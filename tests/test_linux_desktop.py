@@ -146,7 +146,7 @@ def test_focus_session_uses_unique_cwd_title_for_shared_terminal_server(monkeypa
             return [Process(3439)] if self.pid == 100 else []
 
         def cwd(self):
-            return "/home/rafael/Projects/agent-farm"
+            return os.path.join(os.path.expanduser("~"), "Projects", "agent-farm")
 
     monkeypatch.setattr(linux_desktop.psutil, "Process", Process)
     windows = (

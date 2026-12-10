@@ -100,6 +100,10 @@ def test_linux_collector_uses_linux_tools_and_never_starts_iterm(monkeypatch):
     c = collector.Collector()
     c.start()
     assert collector.find_git() == collector.linux_desktop.find_git()
+    monkeypatch.setattr(
+        collector.subprocess, "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(command, 0, "100 ?\n", ""),
+    )
     assert collector.Collector._ttys_for([100]) == {}
     assert c.iterm.lookup("/dev/pts/3") == {}
 

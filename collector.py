@@ -1079,7 +1079,7 @@ class Collector:
         m: dict[int, str] = {}
         for line in out.splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[0].isdigit() and parts[1] not in ("??", "-"):
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1] not in ("?", "??", "-"):
                 m[int(parts[0])] = "/dev/" + parts[1]
         return m
 
