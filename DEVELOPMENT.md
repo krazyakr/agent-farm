@@ -14,6 +14,7 @@ Python, so day-to-day development never touches Swift or the bundle. Linux uses 
 | `main.py` | the Textual app: tree, detail pane, expiring pane, fleet line, usage panel, settings screen |
 | `collector.py` | the passive data layer: registry, transcripts, subagents, the shells under each session, and git; which tab or window holds a session comes from the platform's session host; `python collector.py` prints a one-shot dump |
 | `codex_sessions.py`, `codex_status_hook.py` | metadata-only Codex lifecycle hook recorder and the app-server client that resolves exact observed session IDs to titles and working folders; never requests turns or transcript items. Shared by every platform: which `codex` to run comes from `desktop.py`, and where the events are kept from `apppaths.codex_events_file()` |
+| `opencode_sessions.py` | OpenCode's sessions, read passively from the SQLite database OpenCode 2.x keeps (`apppaths.opencode_db()`, overridable with `AGENT_FARM_OPENCODE_DB`): status from the newest messages and parts, the detail pane's state, child sessions as agent rows. Every connection is read-only (`mode=ro`); no hooks, no server, no writes. Its rows carry synthetic pids from 3,000,000,000 up, disjoint from Codex's 2,000,000,000 range, and the session hosts are never asked to focus one |
 | `desktop.py` | the platform interface: `Desktop` (where the packaged app keeps its files, which git, where Claude Code keeps its sign-in, the process table, the window's wording) and `SessionHost` (what sessions run in, and bringing one forward); `current()` picks this computer's. See [Platforms](#platforms) |
 | `mac_desktop.py` | the Mac's side: the iTerm2 tab map over one Python API connection that follows iTerm2's layout announcements (`it2` only as a focus fallback), the Claude app, the Keychain, `~/Library`, the process table in one kernel call, Homebrew's or Apple's git |
 | `linux_desktop.py` | Linux's side: best-effort X11 window focus (`wmctrl`, `xprop`), the credentials file, the XDG folders, the process table from `/proc/<pid>/stat`, git (apt's, then `/usr/local`'s) |
@@ -63,6 +64,15 @@ Codex waits for on every event, loads nothing of agent-farm's; in the packaged a
 itself with `--codex-hook`, which `main.py` handles before its other imports. The events file is in the packaged app's settings folder
 even from a checkout, since Codex has one set of hooks per user; `AGENT_FARM_CODEX_EVENTS_FILE`
 overrides it.
+
+OpenCode sessions need no setup: `opencode_sessions.py` reads OpenCode 2.x's SQLite database
+read-only on every snapshot, and the collector merges those rows beside Codex's. The
+database is `$XDG_DATA_HOME/opencode/opencode.db` (`~/.local/share/opencode/opencode.db` without
+that variable); `AGENT_FARM_OPENCODE_DB` points elsewhere. A missing database quietly yields no
+rows; a 1.x or unreadable one logs one debounced warning and no rows, and no other collection
+depends on it. OpenCode persists no permission prompts, so a wait is visible only when it
+persisted the question tool, and `focus_instance()` turns OpenCode rows away before the platform
+host is asked: OpenCode does not say which window holds a session.
 
 The supervisor ignores `.venv`, `build`, `dist`, `.build` and `.sparkle-tools`, so building
 the app does not restart the monitor you are looking at. It restarts the child only; edits
