@@ -1,6 +1,7 @@
 import json
 import logging
 import sqlite3
+import subprocess
 import time
 
 import pytest
@@ -305,3 +306,110 @@ def test_malformed_model_and_cost_degrade_without_failing(tmp_path, monkeypatch)
 
 def test_display_state_of_an_unknown_session_is_empty():
     assert opencode_sessions.display_state("ses_unknown") == {}
+
+
+# --- Task 5: the collector merge ------------------------------------------------
+
+
+def _opencode_instance(sid: str = "ses_merge", status: str = "busy", detail: str = "",
+                       cwd: str = "") -> Instance:
+    """An instance shaped exactly like opencode_sessions._as_instance produces."""
+    return Instance(pid=opencode_sessions._synthetic_pid(sid), session_id=sid,
+                    name=f"OpenCode {sid}", cwd=cwd, kind="opencode", entrypoint="opencode",
+                    started_at=100.0, status=status, status_detail=detail, alive=True)
+
+
+def _quiet_collector(tmp_path, monkeypatch) -> collector.Collector:
+    """A collector with an empty registry folder and no processes: nothing but what a test
+    merges in can appear in its snapshot."""
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.setattr(collector, "SESSIONS_DIR", sessions)
+    c = collector.Collector()
+    monkeypatch.setattr(c, "_process_table", lambda: [])
+    return c
+
+
+def test_an_opencode_session_merges_into_the_collector_beside_the_others(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "opencode-branch"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.com",
+                    "commit", "-q", "--allow-empty", "-m", "x"], cwd=repo, check=True)
+    codex_row = Instance(pid=2_000_000_001, session_id="thr_merge", name="Codex review",
+                         kind="codex", entrypoint="codex-cli", started_at=50.0,
+                         status="idle", alive=True)
+    monkeypatch.setattr(codex_sessions, "snapshot", lambda: [codex_row])
+    monkeypatch.setattr(opencode_sessions, "snapshot",
+                        lambda: [_opencode_instance(cwd=str(repo))])
+    got = _quiet_collector(tmp_path, monkeypatch).snapshot()
+    assert [i.session_id for i in got] == ["thr_merge", "ses_merge"]   # merged, Codex intact
+    inst = got[1]
+    assert inst.is_opencode and not Instance(pid=1).is_opencode
+    assert inst.git.get("branch") == "opencode-branch"     # git_info ran for its cwd
+
+
+def test_an_opencode_failure_is_debounced_and_leaves_other_sessions_alone(tmp_path, monkeypatch, caplog):
+    def explode():
+        raise RuntimeError("database exploded")
+
+    codex_row = Instance(pid=2_000_000_002, session_id="thr_survivor", name="Codex review",
+                         kind="codex", entrypoint="codex-cli", started_at=50.0,
+                         status="idle", alive=True)
+    monkeypatch.setattr(codex_sessions, "snapshot", lambda: [codex_row])
+    monkeypatch.setattr(opencode_sessions, "snapshot", explode)
+    monkeypatch.setattr(collector, "_debounce", Debounce())      # a fresh window per test
+    c = _quiet_collector(tmp_path, monkeypatch)
+    with caplog.at_level(logging.ERROR):
+        first = c.snapshot()
+        second = c.snapshot()
+    assert [i.session_id for i in first] == ["thr_survivor"]     # the Codex row is not blanked
+    assert [i.session_id for i in second] == ["thr_survivor"]
+    failures = [r for r in caplog.records if "OpenCode" in r.getMessage()]
+    assert len(failures) == 1                                    # said once, not every tick
+
+
+def test_an_opencode_row_is_never_sent_to_the_session_host():
+    """Its pid is synthetic; the host has no window for it, and must not be asked."""
+    host = type("Host", (), {"focus": lambda *a: pytest.fail("focused something")})()
+    ok, why = collector.Collector.focus_instance(type("C", (), {"host": host})(),
+                                                 _opencode_instance())
+    assert not ok
+    assert why == "can't find the window OpenCode is running in"
+
+
+def test_an_opencode_instances_activity_comes_from_its_display_state(tmp_path, monkeypatch):
+    db = _make_db(tmp_path / "opencode.db",
+                  sessions=[_session("ses_busy"), _session("ses_wait"), _session("ses_text"),
+                            _session("ses_quiet"), _session("ses_done")],
+                  messages=[_message("ses_busy", "assistant", 1, NOW - 10,
+                                     time={"created": ms(NOW - 10)}),
+                            _message("ses_wait", "assistant", 1, NOW - 10,
+                                     time={"created": ms(NOW - 10)}),
+                            _message("ses_text", "assistant", 1, NOW - 60,
+                                     time={"created": ms(NOW - 60), "completed": ms(NOW - 50)}),
+                            _message("ses_quiet", "assistant", 1, NOW - 10,
+                                     time={"created": ms(NOW - 10)}),
+                            _message("ses_done", "assistant", 1, NOW - 60,
+                                     time={"created": ms(NOW - 60), "completed": ms(NOW - 50)}),
+                            _message("ses_done", "idle", 2, NOW - 30, outcome="succeeded")],
+                  parts=[_part("msg_ses_busy_1", "ses_busy", 0, "tool", NOW - 10,
+                               {"name": "shell", "state": {"status": "running",
+                                                           "input": {"command": "make test"}}}),
+                         _part("msg_ses_wait_1", "ses_wait", 0, "tool", NOW - 10,
+                               {"name": "question", "state": {"status": "running",
+                                                              "input": {"questions":
+                                                                        [{"header": "Which repo?"}]}}}),
+                         _part("msg_ses_text_1", "ses_text", 0, "text", NOW - 60,
+                               {"text": "The build is green."}),
+                         _part("msg_ses_done_1", "ses_done", 0, "text", NOW - 60,
+                               {"text": "All done."})])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    by_id = {i.session_id: i for i in opencode_sessions.snapshot(now=NOW)}
+    assert by_id["ses_busy"].status == "busy"
+    assert by_id["ses_busy"].activity == "shell: make test"      # the running tool first
+    assert by_id["ses_wait"].status == "waiting"
+    assert by_id["ses_wait"].activity == "question: Which repo?"  # the question, from status_detail
+    assert by_id["ses_text"].activity == "The build is green."   # busy, no tool: its last text
+    assert by_id["ses_quiet"].activity == "thinking…"            # busy with nothing to show yet
+    assert by_id["ses_done"].activity == "All done."             # idle: its last text
