@@ -105,6 +105,19 @@ def test_a_database_without_the_v2_tables_yields_nothing_and_says_so_once(tmp_pa
     assert all("hunter2" not in r.getMessage() for r in warnings)
 
 
+def test_a_snapshot_reads_the_database_and_leaves_it_byte_for_byte_unchanged(tmp_path, monkeypatch):
+    """The read-only promise is the feature's core, and mode=ro is only its means: this test
+    pins the promise itself, so a future change that writes — through a regressed connection
+    or anything else — fails here instead of silently touching the user's database."""
+    db = _make_db(tmp_path / "opencode.db", sessions=[_session("ses_r")],
+                  messages=[_message("ses_r", "idle", 1, NOW - 60, outcome="succeeded")])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    before = db.read_bytes()
+    sessions = opencode_sessions.snapshot(now=NOW)
+    assert len(sessions) == 1                       # the database was really read
+    assert db.read_bytes() == before                # ... and left no trace of itself
+
+
 def test_a_session_whose_newest_message_is_idle_is_listed_idle_with_its_outcome(tmp_path, monkeypatch):
     db = _make_db(tmp_path / "opencode.db", sessions=[_session("ses_idle")],
                   messages=[_message("ses_idle", "idle", 1, NOW - 60, outcome="succeeded")])
