@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import sqlite3
@@ -413,3 +414,74 @@ def test_an_opencode_instances_activity_comes_from_its_display_state(tmp_path, m
     assert by_id["ses_text"].activity == "The build is green."   # busy, no tool: its last text
     assert by_id["ses_quiet"].activity == "thinking…"            # busy with nothing to show yet
     assert by_id["ses_done"].activity == "All done."             # idle: its last text
+
+
+# --- Task 6: the detail pane and the o key ---------------------------------------
+
+
+def test_the_detail_pane_shows_an_opencode_session_and_claims_no_more(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "opencode-branch"], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.com",
+                    "commit", "-q", "--allow-empty", "-m", "x"], cwd=repo, check=True)
+    db = _make_db(tmp_path / "opencode.db",
+                  sessions=[_session("ses_ui", directory=str(repo),
+                                     model='{"id":"claude-x","providerID":"anthropic","variant":"thinking"}',
+                                     cost=0.42, tokens_input=1000, tokens_output=200,
+                                     tokens_reasoning=50)],
+                  messages=[_message("ses_ui", "user", 1, NOW - 300),
+                            _message("ses_ui", "assistant", 2, NOW - 200,
+                                     time={"created": ms(NOW - 200), "completed": ms(NOW - 100)}),
+                            _message("ses_ui", "assistant", 3, NOW - 50,
+                                     time={"created": ms(NOW - 50)})],
+                  parts=[_part("msg_ses_ui_1", "ses_ui", 0, "text", NOW - 300,
+                               {"text": "please fix the build"}),
+                         _part("msg_ses_ui_3", "ses_ui", 0, "tool", NOW - 50,
+                               {"name": "shell", "state": {"status": "running",
+                                                           "input": {"command": "make test"}}})])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    [inst] = _quiet_collector(tmp_path, monkeypatch).snapshot()   # through the real merge, so git is filled
+    text = main.detail_text(inst, NOW).plain
+    assert "busy" in text and "shell: make test" in text         # status and its detail
+    assert str(repo) in text                                     # the working directory
+    assert "opencode-branch" in text                             # repository and branch
+    assert "anthropic / claude-x (thinking)" in text             # the model
+    assert "started" in text and "1h00m" in text                 # the start age
+    assert "1k tokens" in text and "cost $0.42" in text          # token usage and cost
+    assert "last prompt" in text and "please fix the build" in text
+    assert "running tool" in text
+    for claim in ("transcript", "terminal", "window", "desktop"):
+        assert claim not in text.lower()                         # it claims none of these
+
+
+def test_the_o_key_names_an_opencode_session_and_never_asks_the_host(monkeypatch):
+    toasts, logs = [], []
+
+    async def go():
+        monkeypatch.setattr(main.log, "info", lambda message, *args: logs.append(message % args))
+
+        def forbidden(*a, **kw):
+            pytest.fail("the session host was asked to focus an OpenCode row")
+
+        app = main.AgentFarm()
+        inst = _opencode_instance("ses_focus", status="waiting", detail="question: Which repo?")
+        app.collector.snapshot = lambda: [inst]
+        app.collector.host.focus = forbidden
+        app.notify = lambda message, **kw: toasts.append(message)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(1.5)                      # a tick applies the one-row snapshot
+            await pilot.press("o")
+            for _ in range(20):                          # the worker finishes within a moment
+                await pilot.pause(0.1)
+                if toasts:
+                    break
+            await pilot.press("q")
+
+    asyncio.run(go())
+    assert toasts and "can't find the window OpenCode is running in" in toasts[0]
+    requested = [m for m in logs if m.startswith("focus requested")]
+    assert requested, logs
+    label = requested[0].split(" -> ")[0]                # the label, not the host's log target
+    assert "OpenCode session" in label
+    assert "pid" not in label and "tty" not in label     # no synthetic pid, no TTY
