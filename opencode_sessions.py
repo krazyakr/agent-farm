@@ -167,6 +167,90 @@ def _summary(name: str, inp) -> str:
     return name
 
 
+def _clip(s, n: int = 200) -> str:
+    """Persisted text made safe and short enough for the detail pane."""
+    s = clean_text(s or "").replace("\n", " ").strip()
+    return (s[: n - 1] + "…") if len(s) > n else s
+
+
+def _decode_model(raw):
+    """(provider, model id, variant) from the session's model JSON. An absent, malformed or
+    field-less value degrades to empty strings rather than failing collection."""
+    if not isinstance(raw, str) or not raw.strip():
+        return "", "", ""
+    try:
+        m = json.loads(raw)
+    except (ValueError, TypeError):
+        return "", "", ""
+    if not isinstance(m, dict):
+        return "", "", ""
+    return (clean_text(m.get("providerID") or ""), clean_text(m.get("id") or ""),
+            clean_text(m.get("variant") or ""))
+
+
+def _model_string(provider: str, model_id: str, variant: str) -> str:
+    """A concise model label, shown only when there is something to show."""
+    parts = [p for p in (provider, model_id) if p]
+    if not parts:
+        return ""
+    s = " / ".join(parts)
+    return f"{s} ({variant})" if variant else s
+
+
+def _int_col(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _message_text(message: dict, parts_of) -> str:
+    """The text of one message, from its text parts — where OpenCode keeps content."""
+    chunks = []
+    for part in parts_of(message["id"]):
+        if part["type"] == "text":
+            t = part["data"].get("text")
+            if isinstance(t, str) and t.strip():
+                chunks.append(t.strip())
+    return " ".join(chunks)
+
+
+def _last_user_text(messages: list[dict], parts_of) -> tuple[str, float | None]:
+    """(text, ts) of the newest user message that has any, for an agent's description."""
+    for m in reversed(messages):
+        if m["type"] == "user":
+            text = _message_text(m, parts_of)
+            if text:
+                return _clip(text), m["ts"]
+    return "", None
+
+
+def _last_assistant_text(messages: list[dict], parts_of) -> tuple[str, float | None]:
+    """(text, ts) of the newest assistant message that has any text."""
+    for m in reversed(messages):
+        if m["type"] == "assistant":
+            text = _message_text(m, parts_of)
+            if text:
+                return _clip(text), m["ts"]
+    return "", None
+
+
+def _active_tool(messages: list[dict], parts_of):
+    """(name, summary, ts) of the newest still-running tool, or None when nothing runs."""
+    for m in reversed(messages):
+        if m["type"] != "assistant":
+            continue
+        for part in parts_of(m["id"]):
+            if part["type"] != "tool":
+                continue
+            state = part["data"].get("state")
+            state = state if isinstance(state, dict) else {}
+            if state.get("status") == "running":
+                name = clean_text(part["data"].get("name")) or "tool"
+                return (name, _summary(name, state.get("input")), m["ts"])
+    return None
+
+
 def _synthetic_pid(session_id: str) -> int:
     """A row key of OpenCode's own, in a range of its own: Codex's synthetic pids live from
     2_000_000_000 and must never collide."""
@@ -187,9 +271,60 @@ def _as_instance(session_id: str, row, status: str, detail: str, since) -> Insta
 
 
 def _display_state(row, messages, parts_of, status, detail) -> dict:
-    """What the detail pane shows for one session. Task 4 fills this in; for now it keeps the
-    snapshot loop honest without claiming state it has not derived yet."""
-    return {}
+    """What the detail pane shows for one session: the decoded model, the token and cost
+    columns, and the newest prompt, reply and running tool. Persisted text is sanitized and
+    clipped; full tool arguments, raw JSON and conversation history never go in."""
+    provider, model_id, variant = _decode_model(row["model"])
+    tokens = {name: _int_col(row["tokens_" + name])
+              for name in ("input", "output", "reasoning", "cache_read", "cache_write")}
+    try:
+        cost = float(row["cost"] or 0)
+    except (TypeError, ValueError):
+        cost = 0.0
+    prompt, prompt_ts = _last_user_text(messages, parts_of)
+    text, text_ts = _last_assistant_text(messages, parts_of)
+    return {
+        "status": status, "status_detail": detail,
+        "provider": provider, "model_id": model_id, "variant": variant,
+        "model": _model_string(provider, model_id, variant),
+        "tokens_input": tokens["input"], "tokens_output": tokens["output"],
+        "tokens_reasoning": tokens["reasoning"],
+        "tokens_cache_read": tokens["cache_read"], "tokens_cache_write": tokens["cache_write"],
+        # the cache columns overlap the counts above, so they are kept separately, not summed
+        "tokens_total": tokens["input"] + tokens["output"] + tokens["reasoning"],
+        "cost": cost,
+        "last_prompt": prompt, "last_prompt_ts": prompt_ts,
+        "last_text": text, "last_text_ts": text_ts,
+        "tool": _active_tool(messages, parts_of),
+    }
+
+
+def display_state(session_id: str) -> dict:
+    """What the detail pane shows for one session; an empty mapping when nothing is known."""
+    return _state.get(session_id, {})
+
+
+_CHILD_STATES = {"busy": "running", "waiting": "running", "idle": "dormant",
+                 "unknown": "stale"}     # a child session's own state, as an agent's state
+
+
+def _child_agent(con, session_id: str, row, parts_of, now: float) -> Agent:
+    """A child session as an agent under its head. A persisted child is never marked archived
+    merely for age: only its newest messages say whether it runs, waits, sleeps or is stale."""
+    messages = _read_messages(con, session_id)
+    status, _detail, _since = _status_from(messages, parts_of, now)
+    description, _ts = _last_user_text(messages, parts_of)
+    provider, model_id, variant = _decode_model(row["model"])
+    title = clean_text(row["title"])
+    return Agent(
+        agent_id=session_id,                      # stable: the child's own session id
+        name=title or f"OpenCode session {session_id[-8:]}",
+        agent_type=clean_text(row["agent"]),
+        description=description,
+        model=_model_string(provider, model_id, variant),
+        status=_CHILD_STATES.get(status, "stale"),
+        started_ts=_seconds(row["time_created"]),
+    )
 
 
 def snapshot(now: float | None = None) -> list[Instance]:
@@ -201,15 +336,27 @@ def snapshot(now: float | None = None) -> list[Instance]:
         return []
     try:
         sessions = _read_sessions(con)
-        out = []
+        parts_of = lambda mid: _read_parts(con, mid)
+        children: dict[str, list[str]] = {}
+        for sid, row in sessions.items():
+            if row["parent_id"]:
+                children.setdefault(row["parent_id"], []).append(sid)
+        out, state = [], {}
         for sid, row in sessions.items():
             if row["parent_id"]:
                 continue                            # children hang under their head, never alone
+            updated = _seconds(row["time_updated"])
+            if updated is not None and now - updated > QUIET_KEEP_S:
+                continue                            # gone quiet: a day-old session earns no row
             messages = _read_messages(con, sid)
-            parts_of = lambda mid: _read_parts(con, mid)
             status, detail, since = _status_from(messages, parts_of, now)
-            out.append(_as_instance(sid, row, status, detail, since))
-            _state[sid] = _display_state(row, messages, parts_of, status, detail)
+            inst = _as_instance(sid, row, status, detail, since)
+            inst.agents = [_child_agent(con, cid, sessions[cid], parts_of, now)
+                           for cid in children.get(sid, [])]
+            out.append(inst)
+            state[sid] = _display_state(row, messages, parts_of, status, detail)
+        _state.clear()
+        _state.update(state)
         return out
     finally:
         con.close()
