@@ -181,3 +181,127 @@ def test_annotation_messages_do_not_decide_the_state(tmp_path, monkeypatch):
     monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
     [inst] = opencode_sessions.snapshot(now=NOW)
     assert inst.status == "idle" and inst.status_detail == "succeeded"
+
+
+# --- Task 4: retention, child agents, and detail state -------------------------
+
+def test_a_head_session_is_retained_for_a_day_after_its_last_update(tmp_path, monkeypatch):
+    keep = opencode_sessions.QUIET_KEEP_S
+    fresh = _session("ses_fresh", time_updated=MS - int((keep - 60) * 1000))
+    stale = _session("ses_stale", time_updated=MS - int((keep + 60) * 1000))
+    db = _make_db(tmp_path / "opencode.db", sessions=[fresh, stale])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    got = {i.session_id for i in opencode_sessions.snapshot(now=NOW)}
+    assert got == {"ses_fresh"}                       # the older one has gone quiet
+
+
+def test_archived_heads_and_children_never_appear_as_top_level(tmp_path, monkeypatch):
+    db = _make_db(tmp_path / "opencode.db",
+                  sessions=[_session("ses_arch", time_archived=MS),
+                            _session("ses_child", parent_id="ses_head"),
+                            _session("ses_head")])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    got = {i.session_id for i in opencode_sessions.snapshot(now=NOW)}
+    assert got == {"ses_head"}                        # archived dropped; child is not a root
+
+
+def test_a_child_session_becomes_an_agent_under_its_head(tmp_path, monkeypatch):
+    head = _session("ses_head", title="Head task")
+    child = _session("ses_child", parent_id="ses_head", title="Subtask", agent="scout",
+                     model='{"id":"m2","providerID":"p2","variant":"fast"}')
+    db = _make_db(tmp_path / "opencode.db", sessions=[head, child],
+                  messages=[_message("ses_child", "user", 1, NOW - 40),
+                            _message("ses_child", "idle", 2, NOW - 30, outcome="succeeded")],
+                  parts=[_part("msg_ses_child_1", "ses_child", 0, "text", NOW - 40,
+                               {"text": "investigate the build"})])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    [inst] = opencode_sessions.snapshot(now=NOW)
+    assert inst.session_id == "ses_head"
+    [agent] = inst.agents
+    assert agent.agent_id == "ses_child"              # stable, from the session id
+    assert agent.name == "Subtask"
+    assert agent.agent_type == "scout"
+    assert agent.model == "p2 / m2 (fast)"
+    assert agent.description == "investigate the build"
+    assert agent.status == "dormant"                  # an idle child
+    assert not agent.archived                         # never archived just for age
+
+
+def test_child_status_maps_to_agent_state(tmp_path, monkeypatch):
+    db = _make_db(tmp_path / "opencode.db",
+                  sessions=[_session("ses_h"),
+                            _session("ses_idle", parent_id="ses_h"),
+                            _session("ses_busy", parent_id="ses_h"),
+                            _session("ses_quiet", parent_id="ses_h")],
+                  messages=[_message("ses_idle", "idle", 1, NOW - 10, outcome="succeeded"),
+                            _message("ses_busy", "assistant", 1, NOW - 10,
+                                     time={"created": ms(NOW - 10)})])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    [inst] = opencode_sessions.snapshot(now=NOW)
+    states = {a.agent_id: a.status for a in inst.agents}
+    assert states == {"ses_idle": "dormant", "ses_busy": "running", "ses_quiet": "stale"}
+
+
+def test_a_child_whose_parent_is_missing_is_not_promoted(tmp_path, monkeypatch):
+    db = _make_db(tmp_path / "opencode.db", sessions=[_session("ses_orphan", parent_id="ses_nope")])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    assert opencode_sessions.snapshot(now=NOW) == []
+
+
+def test_synthetic_pids_are_stable_and_live_in_their_own_range():
+    pid = opencode_sessions._synthetic_pid("ses_stable")
+    assert pid == opencode_sessions._synthetic_pid("ses_stable")     # deterministic
+    assert 3_000_000_000 <= pid < 3_147_000_000
+    # Codex's synthetic pids start at 2_000_000_000 and never reach OpenCode's range.
+    assert codex_sessions._synthetic_pid("thr_stable") < 3_000_000_000
+
+
+def test_detail_state_decodes_model_tokens_and_cost(tmp_path, monkeypatch):
+    head = _session("ses_detail",
+                    model='{"id":"claude-x","providerID":"anthropic","variant":"thinking"}',
+                    cost=0.42, tokens_input=1000, tokens_output=200, tokens_reasoning=50,
+                    tokens_cache_read=300, tokens_cache_write=70)
+    db = _make_db(tmp_path / "opencode.db", sessions=[head])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    opencode_sessions.snapshot(now=NOW)
+    st = opencode_sessions.display_state("ses_detail")
+    assert st["model"] == "anthropic / claude-x (thinking)"
+    assert (st["provider"], st["model_id"], st["variant"]) == ("anthropic", "claude-x", "thinking")
+    assert (st["tokens_input"], st["tokens_output"], st["tokens_reasoning"]) == (1000, 200, 50)
+    assert (st["tokens_cache_read"], st["tokens_cache_write"]) == (300, 70)
+    assert st["tokens_total"] == 1250                 # input+output+reasoning, cache not double-counted
+    assert st["cost"] == 0.42
+
+
+def test_detail_state_includes_last_text_and_active_tool(tmp_path, monkeypatch):
+    head = _session("ses_text")
+    db = _make_db(tmp_path / "opencode.db", sessions=[head],
+                  messages=[_message("ses_text", "assistant", 1, NOW - 50,
+                                     time={"created": ms(NOW - 50), "completed": ms(NOW - 40)}),
+                            _message("ses_text", "assistant", 2, NOW - 20,
+                                     time={"created": ms(NOW - 20)})],
+                  parts=[_part("msg_ses_text_1", "ses_text", 0, "text", NOW - 50,
+                               {"text": "The build is green."}),
+                         _part("msg_ses_text_2", "ses_text", 0, "tool", NOW - 20,
+                               {"name": "shell", "state": {"status": "running",
+                                                           "input": {"command": "make test"}}})])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    opencode_sessions.snapshot(now=NOW)
+    st = opencode_sessions.display_state("ses_text")
+    assert st["last_text"] == "The build is green."
+    assert st["tool"] is not None and st["tool"][0] == "shell" and st["tool"][1] == "make test"
+
+
+def test_malformed_model_and_cost_degrade_without_failing(tmp_path, monkeypatch):
+    db = _make_db(tmp_path / "opencode.db",
+                  sessions=[_session("ses_good"), _session("ses_bad", model="not-json{{", cost="oops")])
+    monkeypatch.setattr(opencode_sessions, "OPENCODE_DB", db)
+    got = {i.session_id for i in opencode_sessions.snapshot(now=NOW)}   # must not raise
+    assert got == {"ses_good", "ses_bad"}               # a corrupt value does not suppress the rest
+    st = opencode_sessions.display_state("ses_bad")
+    assert st["model"] == ""
+    assert st["cost"] == 0.0
+
+
+def test_display_state_of_an_unknown_session_is_empty():
+    assert opencode_sessions.display_state("ses_unknown") == {}
