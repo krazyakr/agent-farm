@@ -53,6 +53,10 @@ From a checkout the settings file is `settings.json` next to the code (or
 (`CLAUDE_MONITOR_*`, `monitor_settings.json`) are still read for one release; an old
 settings file is renamed in place on first load.
 
+Agent-grange reporting connects to `127.0.0.1` by default. Set `GRANGE_HOST` in the
+process environment or in `~/.config/agent-farm/.env` to send reports to another host;
+the process environment takes precedence. The existing grange port remains a user setting.
+
 Codex sessions are opt-in. See the public [Codex session sharing guide](docs/codex-session-sharing.md)
 for installation, hook trust, event states, privacy, verification, and removal. From a checkout,
 `.venv/bin/python main.py --install-codex-hooks` merges marked metadata-only handlers into the
